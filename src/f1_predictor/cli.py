@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import typer
+
+from f1_predictor.data import fetch_historical_results
+from f1_predictor.features import build_feature_dataset
+from f1_predictor.model import train_all_stage_models, train_winner_model, walk_forward_backtest
+from f1_predictor.predict import predict_race
+from f1_predictor.weekend import fetch_weekend_session_features_range, validate_weekend_dataset
+
+
+app = typer.Typer(help="F1 race winner prediction CLI.")
+
+
+@app.command("fetch-data")
+def fetch_data(start_season: int = 2021, end_season: int = 2025) -> None:
+    summary = fetch_historical_results(start_season=start_season, end_season=end_season)
+    typer.echo(
+        f"Saved {summary.row_count} driver-race rows for {summary.start_season}-{summary.end_season} to {summary.output_path}"
+    )
+
+
+@app.command("build-dataset")
+def build_dataset() -> None:
+    _, summary = build_feature_dataset()
+    typer.echo(
+        f"Saved {summary.row_count} rows with {summary.trainable_row_count} trainable rows to {summary.output_path}"
+    )
+
+
+@app.command("train-model")
+def train_model(
+    min_train_season: int = 2021,
+    stage: str = typer.Option("final_grid", help="Model stage: pre_quali, post_quali, or final_grid."),
+    train_all_stages: bool = typer.Option(False, help="Train all stages in one run."),
+) -> None:
+    summaries = (
+        train_all_stage_models(min_train_season=min_train_season)
+        if train_all_stages
+        else [train_winner_model(min_train_season=min_train_season, stage=stage)]
+    )
+    for summary in summaries:
+        typer.echo(f"Stage: {summary.stage}")
+        typer.echo(f"Train rows: {summary.train_rows}")
+        typer.echo(f"Test rows: {summary.test_rows}")
+        typer.echo(f"Log loss: {summary.log_loss:.4f}")
+        typer.echo(f"Brier score: {summary.brier_score:.4f}")
+        typer.echo(f"ROC AUC: {summary.roc_auc:.4f}")
+        typer.echo(f"Race top-1 accuracy: {summary.top_1_accuracy:.4f}")
+        typer.echo(f"Saved model to {summary.output_path}")
+
+
+@app.command("backtest")
+def backtest_command(
+    min_train_season: int = 2021,
+    stage: str = typer.Option("final_grid", help="Model stage: pre_quali, post_quali, or final_grid."),
+) -> None:
+    summary = walk_forward_backtest(min_train_season=min_train_season, stage=stage)
+    typer.echo(f"Stage: {summary.stage}")
+    typer.echo(f"Races evaluated: {summary.races_evaluated}")
+    typer.echo(f"Log loss: {summary.log_loss:.4f}")
+    typer.echo(f"Brier score: {summary.brier_score:.4f}")
+    typer.echo(f"ROC AUC: {summary.roc_auc:.4f}")
+    typer.echo(f"Race top-1 accuracy: {summary.top_1_accuracy:.4f}")
+
+
+@app.command("fetch-weekend-data")
+def fetch_weekend_data(
+    start_season: int = 2021,
+    end_season: int = 2026,
+    round_number: int | None = typer.Option(None, help="Optional single round to fetch for each selected season."),
+) -> None:
+    summary = fetch_weekend_session_features_range(
+        start_season=start_season,
+        end_season=end_season,
+        round_number=round_number,
+    )
+    typer.echo(
+        f"Saved {summary.row_count} weekend session rows for {summary.start_season}-{summary.end_season} to {summary.output_path}"
+    )
+
+
+@app.command("validate-weekend-data")
+def validate_weekend_data() -> None:
+    validation = validate_weekend_dataset()
+    if validation.empty:
+        typer.echo("No weekend session dataset found.")
+        return
+    typer.echo(validation.to_string(index=False))
+
+
+@app.command("predict-race")
+def predict_race_command(
+    season: int = typer.Option(..., help="Target season."),
+    round_number: int = typer.Option(..., help="Target round number."),
+    top_n: int = typer.Option(10, help="Number of drivers to show."),
+    stage: str = typer.Option("final_grid", help="Prediction stage: pre_quali, post_quali, or final_grid."),
+) -> None:
+    summary = predict_race(season=season, round_number=round_number, stage=stage)
+    typer.echo(f"Prediction for {summary.race_name} ({summary.season} round {summary.round_number}, {summary.stage})")
+    typer.echo(summary.predictions.head(top_n).to_string(index=False, float_format=lambda value: f"{value:.4f}"))
+
+
+if __name__ == "__main__":
+    app()

@@ -1,0 +1,26 @@
+[project]
+name = "f1-predictor"
+version = "0.1.0"
+description = "Predict Formula 1 race winners from historical statistics."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastf1>=3.6.1",
+    "joblib>=1.4.2",
+    "pandas>=2.2.3",
+    "scikit-learn>=1.6.1",
+    "typer>=0.16.1",
+]
+
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100

@@ -1,0 +1,16 @@
+README.md
+pyproject.toml
+src/f1_predictor/__init__.py
+src/f1_predictor/cli.py
+src/f1_predictor/config.py
+src/f1_predictor/data.py
+src/f1_predictor/features.py
+src/f1_predictor/model.py
+src/f1_predictor/predict.py
+src/f1_predictor/utils.py
+src/f1_predictor/weekend.py
+src/f1_predictor.egg-info/PKG-INFO
+src/f1_predictor.egg-info/SOURCES.txt
+src/f1_predictor.egg-info/dependency_links.txt
+src/f1_predictor.egg-info/requires.txt
+src/f1_predictor.egg-info/top_level.txt
