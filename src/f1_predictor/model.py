@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib.util import find_spec
 
 import joblib
 import pandas as pd
+from sklearn.base import clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier, VotingClassifier
+from sklearn.ensemble import (
+    ExtraTreesClassifier,
+    HistGradientBoostingClassifier,
+    HistGradientBoostingRegressor,
+    RandomForestClassifier,
+    VotingClassifier,
+)
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
+from sklearn.metrics import brier_score_loss, log_loss, mean_absolute_error, roc_auc_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -58,6 +66,7 @@ IDENTIFIER_COLUMNS = [
 @dataclass(frozen=True)
 class TrainSummary:
     stage: str
+    model_name: str
     train_rows: int
     test_rows: int
     log_loss: float
@@ -104,8 +113,8 @@ def _validate_stage(stage: str) -> None:
         raise ValueError(f"Unknown stage '{stage}'. Expected one of: {', '.join(MODEL_STAGES)}")
 
 
-def _make_pipeline(numeric_columns: list[str], categorical_columns: list[str]) -> Pipeline:
-    preprocessor = ColumnTransformer(
+def _make_preprocessor(numeric_columns: list[str], categorical_columns: list[str]) -> ColumnTransformer:
+    return ColumnTransformer(
         transformers=[
             (
                 "numeric",
@@ -129,41 +138,408 @@ def _make_pipeline(numeric_columns: list[str], categorical_columns: list[str]) -
             ),
         ]
     )
-    classifier = VotingClassifier(
-        estimators=[
-            (
-                "hist_gb",
-                HistGradientBoostingClassifier(
-                    learning_rate=0.05,
-                    max_depth=6,
-                    max_iter=400,
-                    min_samples_leaf=10,
-                    random_state=42,
-                ),
+
+
+def _make_pipeline(
+    numeric_columns: list[str],
+    categorical_columns: list[str],
+    estimator,
+) -> Pipeline:
+    preprocessor = _make_preprocessor(numeric_columns=numeric_columns, categorical_columns=categorical_columns)
+    calibrated = CalibratedClassifierCV(estimator=estimator, method="sigmoid", cv=3)
+    return Pipeline(steps=[("preprocessor", preprocessor), ("classifier", calibrated)])
+
+
+def _make_regression_pipeline(
+    numeric_columns: list[str],
+    categorical_columns: list[str],
+):
+    preprocessor = _make_preprocessor(numeric_columns=numeric_columns, categorical_columns=categorical_columns)
+    regressor = HistGradientBoostingRegressor(
+        learning_rate=0.04,
+        max_depth=8,
+        max_iter=500,
+        min_samples_leaf=8,
+        random_state=42,
+    )
+    return Pipeline(steps=[("preprocessor", preprocessor), ("regressor", regressor)])
+
+
+def _fit_auxiliary_models(
+    train_df: pd.DataFrame,
+    feature_columns: list[str],
+    numeric_columns: list[str],
+    categorical_columns: list[str],
+) -> dict:
+    classifier_config = dict(
+        learning_rate=0.04,
+        max_depth=8,
+        max_iter=500,
+        min_samples_leaf=8,
+        random_state=42,
+    )
+    finish_probability_pipeline = _make_pipeline(
+        numeric_columns=numeric_columns,
+        categorical_columns=categorical_columns,
+        estimator=HistGradientBoostingClassifier(**classifier_config),
+    )
+    finish_probability_pipeline.fit(train_df[feature_columns], train_df["did_finish"].astype(int))
+
+    podium_probability_pipeline = _make_pipeline(
+        numeric_columns=numeric_columns,
+        categorical_columns=categorical_columns,
+        estimator=HistGradientBoostingClassifier(**classifier_config),
+    )
+    podium_probability_pipeline.fit(
+        train_df[feature_columns],
+        (pd.to_numeric(train_df["finish_position_num"], errors="coerce") <= 3).fillna(False).astype(int),
+    )
+
+    top_10_probability_pipeline = _make_pipeline(
+        numeric_columns=numeric_columns,
+        categorical_columns=categorical_columns,
+        estimator=HistGradientBoostingClassifier(**classifier_config),
+    )
+    top_10_probability_pipeline.fit(
+        train_df[feature_columns],
+        (pd.to_numeric(train_df["finish_position_num"], errors="coerce") <= 10).fillna(False).astype(int),
+    )
+
+    finish_position_train = train_df.dropna(subset=["finish_position_num"]).copy()
+    finish_position_pipeline = None
+    finish_position_mae = None
+    if not finish_position_train.empty:
+        finish_position_pipeline = _make_regression_pipeline(
+            numeric_columns=numeric_columns,
+            categorical_columns=categorical_columns,
+        )
+        finish_position_pipeline.fit(
+            finish_position_train[feature_columns],
+            finish_position_train["finish_position_num"],
+        )
+        preds = finish_position_pipeline.predict(finish_position_train[feature_columns])
+        finish_position_mae = float(mean_absolute_error(finish_position_train["finish_position_num"], preds))
+
+    return {
+        "finish_probability_pipeline": finish_probability_pipeline,
+        "podium_probability_pipeline": podium_probability_pipeline,
+        "top_10_probability_pipeline": top_10_probability_pipeline,
+        "finish_position_pipeline": finish_position_pipeline,
+        "finish_position_mae": finish_position_mae,
+    }
+
+
+def _candidate_estimators() -> list[tuple[str, object]]:
+    candidates: list[tuple[str, object]] = [
+        (
+            "voting_ensemble",
+            VotingClassifier(
+                estimators=[
+                    (
+                        "hist_gb",
+                        HistGradientBoostingClassifier(
+                            learning_rate=0.05,
+                            max_depth=6,
+                            max_iter=400,
+                            min_samples_leaf=10,
+                            random_state=42,
+                        ),
+                    ),
+                    (
+                        "rf",
+                        RandomForestClassifier(
+                            n_estimators=500,
+                            min_samples_leaf=3,
+                            random_state=42,
+                            n_jobs=-1,
+                            class_weight="balanced_subsample",
+                        ),
+                    ),
+                    (
+                        "logreg",
+                        LogisticRegression(
+                            C=1.5,
+                            max_iter=2000,
+                            class_weight="balanced",
+                        ),
+                    ),
+                ],
+                voting="soft",
             ),
+        ),
+        (
+            "hist_gradient_boosting",
+            HistGradientBoostingClassifier(
+                learning_rate=0.04,
+                max_depth=8,
+                max_iter=500,
+                min_samples_leaf=8,
+                random_state=42,
+            ),
+        ),
+        (
+            "extra_trees",
+            ExtraTreesClassifier(
+                n_estimators=700,
+                min_samples_leaf=2,
+                random_state=42,
+                n_jobs=-1,
+                class_weight="balanced_subsample",
+            ),
+        ),
+        (
+            "random_forest",
+            RandomForestClassifier(
+                n_estimators=700,
+                min_samples_leaf=3,
+                random_state=42,
+                n_jobs=-1,
+                class_weight="balanced_subsample",
+            ),
+        ),
+        (
+            "logistic_regression",
+            LogisticRegression(
+                C=1.5,
+                max_iter=2000,
+                class_weight="balanced",
+            ),
+        ),
+    ]
+
+    if find_spec("catboost") is not None:
+        from catboost import CatBoostClassifier
+
+        candidates.append(
             (
-                "rf",
-                RandomForestClassifier(
-                    n_estimators=500,
-                    min_samples_leaf=3,
+                "catboost",
+                CatBoostClassifier(
+                    iterations=700,
+                    depth=8,
+                    learning_rate=0.03,
+                    loss_function="Logloss",
+                    eval_metric="Logloss",
+                    verbose=False,
+                    random_seed=42,
+                ),
+            )
+        )
+    if find_spec("xgboost") is not None:
+        from xgboost import XGBClassifier
+
+        candidates.append(
+            (
+                "xgboost",
+                XGBClassifier(
+                    n_estimators=700,
+                    max_depth=8,
+                    learning_rate=0.03,
+                    subsample=0.9,
+                    colsample_bytree=0.8,
+                    reg_lambda=1.0,
+                    min_child_weight=2,
+                    objective="binary:logistic",
+                    eval_metric="logloss",
                     random_state=42,
                     n_jobs=-1,
-                    class_weight="balanced_subsample",
                 ),
-            ),
+            )
+        )
+    if find_spec("lightgbm") is not None:
+        from lightgbm import LGBMClassifier
+
+        candidates.append(
             (
-                "logreg",
-                LogisticRegression(
-                    C=1.5,
-                    max_iter=2000,
-                    class_weight="balanced",
+                "lightgbm",
+                LGBMClassifier(
+                    n_estimators=700,
+                    learning_rate=0.03,
+                    num_leaves=31,
+                    subsample=0.9,
+                    colsample_bytree=0.8,
+                    random_state=42,
+                    n_jobs=-1,
                 ),
+            )
+        )
+    return candidates
+
+def _get_candidate_estimators(tuning_mode: str) -> list[tuple[str, object]]:
+    if tuning_mode not in {"fast", "full"}:
+        raise ValueError("tuning_mode must be 'fast' or 'full'")
+    base_candidates = _candidate_estimators()
+    if tuning_mode == "fast":
+        preferred = {
+            "hist_gradient_boosting",
+            "random_forest",
+            "catboost",
+            "xgboost",
+            "lightgbm",
+        }
+        return [candidate for candidate in base_candidates if candidate[0] in preferred]
+    return base_candidates + _tuned_candidate_estimators()
+
+
+def _tuned_candidate_estimators() -> list[tuple[str, object]]:
+    candidates: list[tuple[str, object]] = [
+        (
+            "hist_gradient_boosting_deep",
+            HistGradientBoostingClassifier(
+                learning_rate=0.03,
+                max_depth=10,
+                max_iter=800,
+                min_samples_leaf=6,
+                l2_regularization=0.05,
+                random_state=42,
             ),
-        ],
-        voting="soft",
-    )
-    calibrated = CalibratedClassifierCV(estimator=classifier, method="sigmoid", cv=3)
-    return Pipeline(steps=[("preprocessor", preprocessor), ("classifier", calibrated)])
+        ),
+        (
+            "hist_gradient_boosting_wide",
+            HistGradientBoostingClassifier(
+                learning_rate=0.05,
+                max_depth=7,
+                max_iter=1000,
+                min_samples_leaf=4,
+                l2_regularization=0.01,
+                random_state=42,
+            ),
+        ),
+        (
+            "random_forest_tuned",
+            RandomForestClassifier(
+                n_estimators=1200,
+                min_samples_leaf=2,
+                max_features="sqrt",
+                random_state=42,
+                n_jobs=-1,
+                class_weight="balanced_subsample",
+            ),
+        ),
+        (
+            "extra_trees_tuned",
+            ExtraTreesClassifier(
+                n_estimators=1200,
+                min_samples_leaf=1,
+                max_features="sqrt",
+                random_state=42,
+                n_jobs=-1,
+                class_weight="balanced_subsample",
+            ),
+        ),
+    ]
+
+    if find_spec("catboost") is not None:
+        from catboost import CatBoostClassifier
+
+        candidates.extend(
+            [
+                (
+                    "catboost_depth8",
+                    CatBoostClassifier(
+                        iterations=1000,
+                        depth=8,
+                        learning_rate=0.03,
+                        l2_leaf_reg=5.0,
+                        loss_function="Logloss",
+                        eval_metric="Logloss",
+                        verbose=False,
+                        random_seed=42,
+                    ),
+                ),
+                (
+                    "catboost_depth10",
+                    CatBoostClassifier(
+                        iterations=1400,
+                        depth=10,
+                        learning_rate=0.02,
+                        l2_leaf_reg=7.0,
+                        loss_function="Logloss",
+                        eval_metric="Logloss",
+                        verbose=False,
+                        random_seed=42,
+                    ),
+                ),
+            ]
+        )
+    if find_spec("xgboost") is not None:
+        from xgboost import XGBClassifier
+
+        candidates.extend(
+            [
+                (
+                    "xgboost_tuned_a",
+                    XGBClassifier(
+                        n_estimators=1200,
+                        max_depth=8,
+                        learning_rate=0.02,
+                        subsample=0.9,
+                        colsample_bytree=0.75,
+                        reg_lambda=1.5,
+                        reg_alpha=0.1,
+                        min_child_weight=1,
+                        objective="binary:logistic",
+                        eval_metric="logloss",
+                        random_state=42,
+                        n_jobs=-1,
+                    ),
+                ),
+                (
+                    "xgboost_tuned_b",
+                    XGBClassifier(
+                        n_estimators=900,
+                        max_depth=6,
+                        learning_rate=0.03,
+                        subsample=0.85,
+                        colsample_bytree=0.85,
+                        reg_lambda=2.0,
+                        reg_alpha=0.2,
+                        min_child_weight=2,
+                        objective="binary:logistic",
+                        eval_metric="logloss",
+                        random_state=42,
+                        n_jobs=-1,
+                    ),
+                ),
+            ]
+        )
+    if find_spec("lightgbm") is not None:
+        from lightgbm import LGBMClassifier
+
+        candidates.extend(
+            [
+                (
+                    "lightgbm_tuned_a",
+                    LGBMClassifier(
+                        n_estimators=1200,
+                        learning_rate=0.02,
+                        num_leaves=63,
+                        min_child_samples=8,
+                        subsample=0.9,
+                        colsample_bytree=0.75,
+                        reg_lambda=1.0,
+                        random_state=42,
+                        n_jobs=-1,
+                        verbosity=-1,
+                    ),
+                ),
+                (
+                    "lightgbm_tuned_b",
+                    LGBMClassifier(
+                        n_estimators=900,
+                        learning_rate=0.03,
+                        num_leaves=31,
+                        min_child_samples=5,
+                        subsample=0.85,
+                        colsample_bytree=0.85,
+                        reg_lambda=2.0,
+                        random_state=42,
+                        n_jobs=-1,
+                        verbosity=-1,
+                    ),
+                ),
+            ]
+        )
+    return candidates
 
 
 def _race_level_top_1_accuracy(test_df: pd.DataFrame, probabilities: pd.Series) -> float:
@@ -191,16 +567,85 @@ def _compute_metrics(test_df: pd.DataFrame, probabilities: pd.Series) -> dict[st
     }
 
 
-def _fit_bundle(train_df: pd.DataFrame, feature_df: pd.DataFrame, stage: str) -> dict:
+def _split_train_validation(train_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    race_keys = (
+        train_df[["season", "round", "raceDate"]]
+        .drop_duplicates()
+        .sort_values(["season", "round", "raceDate"])
+        .reset_index(drop=True)
+    )
+    if len(race_keys) < 8:
+        return train_df.copy(), train_df.copy()
+    validation_races = max(6, len(race_keys) // 5)
+    validation_keys = race_keys.tail(validation_races)[["season", "round"]]
+    key_frame = validation_keys.assign(_is_validation=True)
+    tagged = train_df.merge(key_frame, on=["season", "round"], how="left")
+    validation_df = tagged[tagged["_is_validation"] == True].drop(columns="_is_validation").copy()
+    fit_df = tagged[tagged["_is_validation"] != True].drop(columns="_is_validation").copy()
+    if fit_df.empty or validation_df.empty:
+        return train_df.copy(), train_df.copy()
+    return fit_df, validation_df
+
+
+def _metrics_sort_key(metrics: dict[str, float]) -> tuple[float, float, float, float]:
+    return (
+        metrics["log_loss"],
+        metrics["brier_score"],
+        -metrics["roc_auc"],
+        -metrics["top_1_accuracy"],
+    )
+
+
+def _fit_bundle(train_df: pd.DataFrame, feature_df: pd.DataFrame, stage: str, tuning_mode: str = "fast") -> dict:
     numeric_columns, categorical_columns = get_feature_columns(feature_df, stage=stage)
-    pipeline = _make_pipeline(numeric_columns=numeric_columns, categorical_columns=categorical_columns)
-    x_train = train_df[numeric_columns + categorical_columns]
-    y_train = train_df[TARGET_COLUMN]
-    pipeline.fit(x_train, y_train)
+    feature_columns = numeric_columns + categorical_columns
+    fit_df, validation_df = _split_train_validation(train_df)
+    candidate_metrics: dict[str, dict[str, float]] = {}
+    best_name = ""
+    best_estimator = None
+    best_metrics: dict[str, float] | None = None
+
+    for name, estimator in _get_candidate_estimators(tuning_mode=tuning_mode):
+        pipeline = _make_pipeline(
+            numeric_columns=numeric_columns,
+            categorical_columns=categorical_columns,
+            estimator=clone(estimator),
+        )
+        pipeline.fit(fit_df[feature_columns], fit_df[TARGET_COLUMN])
+        validation_probabilities = pd.Series(
+            pipeline.predict_proba(validation_df[feature_columns])[:, 1],
+            index=validation_df.index,
+        )
+        metrics = _compute_metrics(test_df=validation_df, probabilities=validation_probabilities)
+        candidate_metrics[name] = metrics
+        if best_metrics is None or _metrics_sort_key(metrics) < _metrics_sort_key(best_metrics):
+            best_name = name
+            best_estimator = clone(estimator)
+            best_metrics = metrics
+
+    if best_estimator is None:
+        raise RuntimeError("No candidate estimators were available for training.")
+
+    pipeline = _make_pipeline(
+        numeric_columns=numeric_columns,
+        categorical_columns=categorical_columns,
+        estimator=best_estimator,
+    )
+    pipeline.fit(train_df[feature_columns], train_df[TARGET_COLUMN])
+    auxiliary_models = _fit_auxiliary_models(
+        train_df=train_df,
+        feature_columns=feature_columns,
+        numeric_columns=numeric_columns,
+        categorical_columns=categorical_columns,
+    )
     return {
+        "model_name": best_name,
         "pipeline": pipeline,
         "numeric_columns": numeric_columns,
         "categorical_columns": categorical_columns,
+        "candidate_metrics": candidate_metrics,
+        "validation_metrics": best_metrics,
+        **auxiliary_models,
     }
 
 
@@ -208,6 +653,7 @@ def train_winner_model(
     feature_df: pd.DataFrame | None = None,
     min_train_season: int | None = None,
     stage: str = "final_grid",
+    tuning_mode: str = "fast",
 ) -> TrainSummary:
     _validate_stage(stage)
     df = feature_df.copy() if feature_df is not None else load_feature_dataset()
@@ -228,24 +674,45 @@ def train_winner_model(
     if train_df.empty or test_df.empty:
         raise RuntimeError("Need at least two time periods of data to train and validate the model.")
 
-    bundle = _fit_bundle(train_df=train_df, feature_df=df, stage=stage)
+    bundle = _fit_bundle(train_df=train_df, feature_df=df, stage=stage, tuning_mode=tuning_mode)
     feature_columns = bundle["numeric_columns"] + bundle["categorical_columns"]
     probabilities = pd.Series(bundle["pipeline"].predict_proba(test_df[feature_columns])[:, 1], index=test_df.index)
     metrics = _compute_metrics(test_df=test_df, probabilities=probabilities)
 
     ensure_dir(MODELS_DIR)
     all_bundles = load_model_bundle(allow_missing=True)
+    finish_feature_columns = bundle["numeric_columns"] + bundle["categorical_columns"]
+    finish_probability = pd.Series(
+        bundle["finish_probability_pipeline"].predict_proba(test_df[finish_feature_columns])[:, 1],
+        index=test_df.index,
+    )
+    finish_model_metrics = _compute_metrics(
+        test_df=test_df.assign(isWin=test_df["did_finish"].astype(int)),
+        probabilities=finish_probability,
+    )
+    finish_position_metrics = {}
+    if bundle.get("finish_position_pipeline") is not None:
+        finish_position_test = test_df.dropna(subset=["finish_position_num"]).copy()
+        if not finish_position_test.empty:
+            finish_predictions = bundle["finish_position_pipeline"].predict(finish_position_test[finish_feature_columns])
+            finish_position_metrics = {
+                "mae": float(mean_absolute_error(finish_position_test["finish_position_num"], finish_predictions))
+            }
+
     all_bundles[stage] = {
         **bundle,
         "train_seasons": sorted(train_df["season"].unique().tolist()),
         "test_seasons": sorted(test_df["season"].unique().tolist()),
         "metrics": metrics,
+        "finish_model_metrics": finish_model_metrics,
+        "finish_position_metrics": finish_position_metrics,
         "stage": stage,
     }
     joblib.dump(all_bundles, MODEL_PATH)
 
     return TrainSummary(
         stage=stage,
+        model_name=bundle["model_name"],
         train_rows=len(train_df),
         test_rows=len(test_df),
         log_loss=metrics["log_loss"],
@@ -256,8 +723,20 @@ def train_winner_model(
     )
 
 
-def train_all_stage_models(feature_df: pd.DataFrame | None = None, min_train_season: int | None = None) -> list[TrainSummary]:
-    return [train_winner_model(feature_df=feature_df, min_train_season=min_train_season, stage=stage) for stage in MODEL_STAGES]
+def train_all_stage_models(
+    feature_df: pd.DataFrame | None = None,
+    min_train_season: int | None = None,
+    tuning_mode: str = "fast",
+) -> list[TrainSummary]:
+    return [
+        train_winner_model(
+            feature_df=feature_df,
+            min_train_season=min_train_season,
+            stage=stage,
+            tuning_mode=tuning_mode,
+        )
+        for stage in MODEL_STAGES
+    ]
 
 
 def walk_forward_backtest(
@@ -265,6 +744,8 @@ def walk_forward_backtest(
     min_train_season: int = 2021,
     stage: str = "final_grid",
     min_training_races: int = 12,
+    max_races: int | None = None,
+    tuning_mode: str = "fast",
 ) -> BacktestSummary:
     _validate_stage(stage)
     df = feature_df.copy() if feature_df is not None else load_feature_dataset()
@@ -277,6 +758,7 @@ def walk_forward_backtest(
     )
 
     all_predictions: list[pd.DataFrame] = []
+    evaluated_races = 0
     for _, race in race_keys.iterrows():
         test_mask = (df["season"] == race["season"]) & (df["round"] == race["round"])
         train_mask = (df["raceDate"] < race["raceDate"]) | (
@@ -286,12 +768,15 @@ def walk_forward_backtest(
         test_df = df[test_mask].copy()
         if train_df.empty or len(train_df[["season", "round"]].drop_duplicates()) < min_training_races:
             continue
-        bundle = _fit_bundle(train_df=train_df, feature_df=df, stage=stage)
+        bundle = _fit_bundle(train_df=train_df, feature_df=df, stage=stage, tuning_mode="fast")
         feature_columns = bundle["numeric_columns"] + bundle["categorical_columns"]
         probabilities = bundle["pipeline"].predict_proba(test_df[feature_columns])[:, 1]
         scored = test_df[["season", "round", TARGET_COLUMN]].copy()
         scored["predicted_probability"] = probabilities
         all_predictions.append(scored)
+        evaluated_races += 1
+        if max_races is not None and evaluated_races >= max_races:
+            break
 
     if not all_predictions:
         raise RuntimeError("Walk-forward backtest produced no evaluable races.")

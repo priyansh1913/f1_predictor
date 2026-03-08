@@ -16,3 +16,6 @@ WEATHER_FORECAST_PATH = RAW_DIR / "weather_forecasts.csv"
 SEASON_LINEUPS_PATH = RAW_DIR / "season_lineups.csv"
 FEATURES_PATH = PROCESSED_DIR / "driver_race_features.csv"
 MODEL_PATH = MODELS_DIR / "winner_model.joblib"
+
+CIRCUIT_METADATA_PATH = RAW_DIR / "circuit_metadata.csv"
+STRATEGY_PRIORS_PATH = RAW_DIR / "strategy_priors.csv"

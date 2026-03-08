@@ -4,6 +4,7 @@ import typer
 
 from f1_predictor.data import fetch_historical_results
 from f1_predictor.features import build_feature_dataset
+from f1_predictor.inputs import fetch_weather_forecasts
 from f1_predictor.model import train_all_stage_models, train_winner_model, walk_forward_backtest
 from f1_predictor.predict import predict_race
 from f1_predictor.weekend import fetch_weekend_session_features_range, validate_weekend_dataset
@@ -33,14 +34,16 @@ def train_model(
     min_train_season: int = 2021,
     stage: str = typer.Option("final_grid", help="Model stage: pre_quali, post_quali, or final_grid."),
     train_all_stages: bool = typer.Option(False, help="Train all stages in one run."),
+    tuning_mode: str = typer.Option("fast", help="Tuning mode: fast or full."),
 ) -> None:
     summaries = (
-        train_all_stage_models(min_train_season=min_train_season)
+        train_all_stage_models(min_train_season=min_train_season, tuning_mode=tuning_mode)
         if train_all_stages
-        else [train_winner_model(min_train_season=min_train_season, stage=stage)]
+        else [train_winner_model(min_train_season=min_train_season, stage=stage, tuning_mode=tuning_mode)]
     )
     for summary in summaries:
         typer.echo(f"Stage: {summary.stage}")
+        typer.echo(f"Selected model: {summary.model_name}")
         typer.echo(f"Train rows: {summary.train_rows}")
         typer.echo(f"Test rows: {summary.test_rows}")
         typer.echo(f"Log loss: {summary.log_loss:.4f}")
@@ -54,8 +57,9 @@ def train_model(
 def backtest_command(
     min_train_season: int = 2021,
     stage: str = typer.Option("final_grid", help="Model stage: pre_quali, post_quali, or final_grid."),
+    max_races: int | None = typer.Option(None, help="Optional cap for faster walk-forward checks."),
 ) -> None:
-    summary = walk_forward_backtest(min_train_season=min_train_season, stage=stage)
+    summary = walk_forward_backtest(min_train_season=min_train_season, stage=stage, max_races=max_races)
     typer.echo(f"Stage: {summary.stage}")
     typer.echo(f"Races evaluated: {summary.races_evaluated}")
     typer.echo(f"Log loss: {summary.log_loss:.4f}")
@@ -77,6 +81,24 @@ def fetch_weekend_data(
     )
     typer.echo(
         f"Saved {summary.row_count} weekend session rows for {summary.start_season}-{summary.end_season} to {summary.output_path}"
+    )
+
+
+@app.command("fetch-weather")
+def fetch_weather_command(
+    start_season: int = 2026,
+    end_season: int = 2026,
+    round_number: int | None = typer.Option(None, help="Optional single round to fetch for each selected season."),
+    overwrite: bool = typer.Option(False, help="Overwrite existing weather rows for the selected races."),
+) -> None:
+    summary = fetch_weather_forecasts(
+        start_season=start_season,
+        end_season=end_season,
+        round_number=round_number,
+        overwrite=overwrite,
+    )
+    typer.echo(
+        f"Saved {summary.row_count} weather rows for {summary.start_season}-{summary.end_season} to {summary.output_path}"
     )
 
 

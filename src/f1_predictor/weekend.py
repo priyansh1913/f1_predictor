@@ -16,7 +16,7 @@ from f1_predictor.inputs import load_season_lineups
 from f1_predictor.utils import ensure_dir
 
 
-SESSION_IDENTIFIERS = ("FP1", "FP2", "FP3", "Q")
+SESSION_IDENTIFIERS = ("FP1", "FP2", "FP3", "SQ", "S", "Q")
 
 
 @dataclass(frozen=True)
@@ -84,7 +84,11 @@ def validate_weekend_dataset() -> pd.DataFrame:
         .nunique()
         .rename(columns={"session": "sessions_found"})
     )
-    validation["is_complete"] = validation["sessions_found"] >= len(SESSION_IDENTIFIERS)
+    session_sets = weekend.groupby(["season", "round"])["session"].agg(lambda values: set(values.tolist()))
+    validation["is_complete"] = validation.apply(
+        lambda row: _is_complete_session_set(session_sets.get((row["season"], row["round"]), set())),
+        axis=1,
+    )
     return validation.sort_values(["season", "round"]).reset_index(drop=True)
 
 
@@ -97,8 +101,18 @@ def _load_existing_weekend_features() -> pd.DataFrame:
 def _completed_race_keys(frame: pd.DataFrame) -> set[tuple[int, int]]:
     if frame.empty or "season" not in frame.columns or "round" not in frame.columns:
         return set()
-    pairs = frame[["season", "round"]].drop_duplicates()
-    return {(int(row["season"]), int(row["round"])) for _, row in pairs.iterrows()}
+    session_sets = frame.groupby(["season", "round"])["session"].agg(lambda values: set(values.tolist()))
+    return {
+        (int(season), int(round_number))
+        for (season, round_number), sessions in session_sets.items()
+        if _is_complete_session_set(sessions)
+    }
+
+
+def _is_complete_session_set(sessions: set[str]) -> bool:
+    standard_weekend = {"FP1", "FP2", "FP3", "Q"}
+    sprint_weekend = {"FP1", "SQ", "S", "Q"}
+    return standard_weekend.issubset(sessions) or sprint_weekend.issubset(sessions)
 
 
 def _save_weekend_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
@@ -202,7 +216,7 @@ def build_target_entry_rows(
             "Run fetch-weekend-data for that season first."
         )
 
-    preference = pd.Categorical(target_sessions["session"], categories=["Q", "FP3", "FP2", "FP1"], ordered=True)
+    preference = pd.Categorical(target_sessions["session"], categories=["Q", "SQ", "FP3", "FP2", "FP1", "S"], ordered=True)
     target_sessions = target_sessions.assign(_session_preference=preference)
     target_sessions.sort_values(["driverCode", "_session_preference"], inplace=True)
     entrants = target_sessions.groupby("driverCode", dropna=False, as_index=False).first()
@@ -264,8 +278,9 @@ def build_target_entry_rows(
     ).str.strip()
     entrants["driverId"] = entrants["driverId"].fillna(entrants["driverName"].map(_slugify))
     entrants["constructorId"] = entrants["constructorId"].fillna(entrants["constructorId_team"])
-    entrants["grid"] = entrants["session_position"].where(entrants["session"] == "Q")
+    entrants["grid"] = entrants["session_position"].where(entrants["session"].isin(["Q", "SQ"]))
     entrants = _apply_grid_penalties(entrants, season=season, round_number=round_number)
+    entrants = _filter_confirmed_starters(entrants)
 
     target_rows = pd.DataFrame(
         {
@@ -292,6 +307,28 @@ def build_target_entry_rows(
     return target_rows
 
 
+def _filter_confirmed_starters(entrants: pd.DataFrame) -> pd.DataFrame:
+    if entrants.empty:
+        return entrants
+    has_final_grid = "final_grid_position" in entrants.columns and entrants["final_grid_position"].notna().any()
+    has_pit_lane = "pit_lane_start" in entrants.columns and entrants["pit_lane_start"].fillna(False).any()
+    if not has_final_grid and not has_pit_lane:
+        return entrants
+
+    starter_mask = pd.Series(False, index=entrants.index)
+    if has_final_grid:
+        starter_mask = starter_mask | entrants["final_grid_position"].notna()
+    if has_pit_lane:
+        starter_mask = starter_mask | entrants["pit_lane_start"].fillna(False).astype(bool)
+
+    filtered = entrants.loc[starter_mask].copy()
+    if filtered.empty:
+        return entrants
+    if "final_grid_position" in filtered.columns:
+        filtered.sort_values(["final_grid_position", "grid", "driverCode"], na_position="last", inplace=True)
+    return filtered.reset_index(drop=True)
+
+
 def _race_session_frames(
     season: int,
     round_number: int,
@@ -303,7 +340,11 @@ def _race_session_frames(
     for session_identifier in SESSION_IDENTIFIERS:
         try:
             session = fastf1.get_session(season, round_number, session_identifier)
-            session.load(telemetry=False, weather=True, messages=False)
+            session.load(
+                telemetry=False,
+                weather=True,
+                messages=session_identifier in {"SQ", "Q"},
+            )
             frame = _extract_session_frame(
                 session=session,
                 season=season,
@@ -366,8 +407,14 @@ def _extract_session_frame(
         base["long_run_best_stint_length"] = pd.NA
         base["long_run_degradation_per_lap"] = pd.NA
         base["primary_long_run_compound"] = pd.NA
+        base["long_run_soft_avg_lap_seconds"] = pd.NA
+        base["long_run_medium_avg_lap_seconds"] = pd.NA
+        base["long_run_hard_avg_lap_seconds"] = pd.NA
+        base["long_run_soft_best_stint_length"] = pd.NA
+        base["long_run_medium_best_stint_length"] = pd.NA
+        base["long_run_hard_best_stint_length"] = pd.NA
 
-    if session_identifier == "Q":
+    if session_identifier in {"Q", "SQ"}:
         q_columns = [column for column in ("q1_time", "q2_time", "q3_time") if column in base.columns]
         if q_columns:
             q_seconds = base[q_columns].apply(pd.to_timedelta).apply(lambda series: series.dt.total_seconds())
@@ -469,6 +516,12 @@ def _extract_long_run_summary(session) -> pd.DataFrame:
                 "long_run_best_stint_length",
                 "long_run_degradation_per_lap",
                 "primary_long_run_compound",
+                "long_run_soft_avg_lap_seconds",
+                "long_run_medium_avg_lap_seconds",
+                "long_run_hard_avg_lap_seconds",
+                "long_run_soft_best_stint_length",
+                "long_run_medium_best_stint_length",
+                "long_run_hard_best_stint_length",
             ]
         )
 
@@ -489,6 +542,12 @@ def _extract_long_run_summary(session) -> pd.DataFrame:
                 "long_run_best_stint_length",
                 "long_run_degradation_per_lap",
                 "primary_long_run_compound",
+                "long_run_soft_avg_lap_seconds",
+                "long_run_medium_avg_lap_seconds",
+                "long_run_hard_avg_lap_seconds",
+                "long_run_soft_best_stint_length",
+                "long_run_medium_best_stint_length",
+                "long_run_hard_best_stint_length",
             ]
         )
 
@@ -522,12 +581,32 @@ def _extract_long_run_summary(session) -> pd.DataFrame:
                 "long_run_best_stint_length",
                 "long_run_degradation_per_lap",
                 "primary_long_run_compound",
+                "long_run_soft_avg_lap_seconds",
+                "long_run_medium_avg_lap_seconds",
+                "long_run_hard_avg_lap_seconds",
+                "long_run_soft_best_stint_length",
+                "long_run_medium_best_stint_length",
+                "long_run_hard_best_stint_length",
             ]
         )
 
     summary = pd.DataFrame(rows)
     summary.sort_values(["driverNumber", "stint_length", "stint_avg_lap_seconds"], ascending=[True, False, True], inplace=True)
     best_stints = summary.groupby("driverNumber", as_index=False).first()
+    compound_summary = (
+        summary[summary["compound"].isin(["SOFT", "MEDIUM", "HARD"])].copy()
+        .sort_values(["driverNumber", "compound", "stint_length", "stint_avg_lap_seconds"], ascending=[True, True, False, True])
+        .groupby(["driverNumber", "compound"], as_index=False)
+        .first()
+    )
+    if not compound_summary.empty:
+        compound_summary["compound"] = compound_summary["compound"].str.lower()
+        avg_pivot = compound_summary.pivot(index="driverNumber", columns="compound", values="stint_avg_lap_seconds")
+        len_pivot = compound_summary.pivot(index="driverNumber", columns="compound", values="stint_length")
+        avg_pivot = avg_pivot.rename(columns={compound: f"long_run_{compound}_avg_lap_seconds" for compound in avg_pivot.columns})
+        len_pivot = len_pivot.rename(columns={compound: f"long_run_{compound}_best_stint_length" for compound in len_pivot.columns})
+        compound_features = avg_pivot.join(len_pivot, how="outer").reset_index()
+        best_stints = best_stints.merge(compound_features, on="driverNumber", how="left")
     best_stints.rename(
         columns={
             "stint_avg_lap_seconds": "long_run_avg_lap_seconds",
@@ -537,6 +616,16 @@ def _extract_long_run_summary(session) -> pd.DataFrame:
         },
         inplace=True,
     )
+    for column in [
+        "long_run_soft_avg_lap_seconds",
+        "long_run_medium_avg_lap_seconds",
+        "long_run_hard_avg_lap_seconds",
+        "long_run_soft_best_stint_length",
+        "long_run_medium_best_stint_length",
+        "long_run_hard_best_stint_length",
+    ]:
+        if column not in best_stints.columns:
+            best_stints[column] = pd.NA
     return best_stints[
         [
             "driverNumber",
@@ -544,6 +633,12 @@ def _extract_long_run_summary(session) -> pd.DataFrame:
             "long_run_best_stint_length",
             "long_run_degradation_per_lap",
             "primary_long_run_compound",
+            "long_run_soft_avg_lap_seconds",
+            "long_run_medium_avg_lap_seconds",
+            "long_run_hard_avg_lap_seconds",
+            "long_run_soft_best_stint_length",
+            "long_run_medium_best_stint_length",
+            "long_run_hard_best_stint_length",
         ]
     ]
 

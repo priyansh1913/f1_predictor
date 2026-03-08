@@ -5,9 +5,9 @@ from dataclasses import dataclass
 import pandas as pd
 
 from f1_predictor.config import FEATURES_PATH, PROCESSED_DIR, RAW_RESULTS_PATH
-from f1_predictor.inputs import load_weather_forecasts
+from f1_predictor.inputs import load_circuit_metadata, load_strategy_priors, load_weather_forecasts
 from f1_predictor.utils import ensure_dir
-from f1_predictor.weekend import load_weekend_session_features
+from f1_predictor.weekend import load_grid_penalties, load_weekend_session_features
 
 
 ROLLING_WINDOWS = (3, 5)
@@ -48,7 +48,8 @@ def _load_weekend_feature_frame() -> pd.DataFrame:
         if session_frame.empty:
             continue
 
-        session_frame = session_frame[
+        session_frame = _select_with_missing(
+            session_frame,
             join_keys
             + [
                 "best_lap_seconds",
@@ -59,6 +60,12 @@ def _load_weekend_feature_frame() -> pd.DataFrame:
                 "long_run_best_stint_length",
                 "long_run_degradation_per_lap",
                 "primary_long_run_compound",
+                "long_run_soft_avg_lap_seconds",
+                "long_run_medium_avg_lap_seconds",
+                "long_run_hard_avg_lap_seconds",
+                "long_run_soft_best_stint_length",
+                "long_run_medium_best_stint_length",
+                "long_run_hard_best_stint_length",
                 "session_air_temp_mean",
                 "session_track_temp_mean",
                 "session_humidity_mean",
@@ -66,7 +73,7 @@ def _load_weekend_feature_frame() -> pd.DataFrame:
                 "session_wind_speed_mean",
                 "session_rainfall_flag",
             ]
-        ].rename(
+        ).rename(
             columns={
                 "best_lap_seconds": f"{session_name.lower()}_best_lap_seconds",
                 "best_lap_rank": f"{session_name.lower()}_best_lap_rank",
@@ -76,6 +83,12 @@ def _load_weekend_feature_frame() -> pd.DataFrame:
                 "long_run_best_stint_length": f"{session_name.lower()}_long_run_best_stint_length",
                 "long_run_degradation_per_lap": f"{session_name.lower()}_long_run_degradation_per_lap",
                 "primary_long_run_compound": f"{session_name.lower()}_primary_long_run_compound",
+                "long_run_soft_avg_lap_seconds": f"{session_name.lower()}_long_run_soft_avg_lap_seconds",
+                "long_run_medium_avg_lap_seconds": f"{session_name.lower()}_long_run_medium_avg_lap_seconds",
+                "long_run_hard_avg_lap_seconds": f"{session_name.lower()}_long_run_hard_avg_lap_seconds",
+                "long_run_soft_best_stint_length": f"{session_name.lower()}_long_run_soft_best_stint_length",
+                "long_run_medium_best_stint_length": f"{session_name.lower()}_long_run_medium_best_stint_length",
+                "long_run_hard_best_stint_length": f"{session_name.lower()}_long_run_hard_best_stint_length",
                 "session_air_temp_mean": f"{session_name.lower()}_air_temp_mean",
                 "session_track_temp_mean": f"{session_name.lower()}_track_temp_mean",
                 "session_humidity_mean": f"{session_name.lower()}_humidity_mean",
@@ -86,9 +99,10 @@ def _load_weekend_feature_frame() -> pd.DataFrame:
         )
         merged = session_frame if merged is None else merged.merge(session_frame, on=join_keys, how="outer")
 
-    qualifying_frame = raw_weekend[raw_weekend["session"] == "Q"].copy()
-    if not qualifying_frame.empty:
-        qualifying_frame = qualifying_frame[
+    sprint_quali_frame = raw_weekend[raw_weekend["session"] == "SQ"].copy()
+    if not sprint_quali_frame.empty:
+        sprint_quali_frame = _select_with_missing(
+            sprint_quali_frame,
             join_keys
             + [
                 "session_position",
@@ -102,7 +116,73 @@ def _load_weekend_feature_frame() -> pd.DataFrame:
                 "session_wind_speed_mean",
                 "session_rainfall_flag",
             ]
-        ].rename(
+        ).rename(
+            columns={
+                "session_position": "sprint_qualifying_position",
+                "qualifying_best_lap_seconds": "sprint_qualifying_best_lap_seconds",
+                "best_lap_rank": "sprint_qualifying_lap_rank",
+                "best_lap_gap_to_session_best": "sprint_qualifying_gap_to_best",
+                "session_air_temp_mean": "sprint_qualifying_air_temp_mean",
+                "session_track_temp_mean": "sprint_qualifying_track_temp_mean",
+                "session_humidity_mean": "sprint_qualifying_humidity_mean",
+                "session_pressure_mean": "sprint_qualifying_pressure_mean",
+                "session_wind_speed_mean": "sprint_qualifying_wind_speed_mean",
+                "session_rainfall_flag": "sprint_qualifying_rainfall_flag",
+            }
+        )
+        merged = sprint_quali_frame if merged is None else merged.merge(sprint_quali_frame, on=join_keys, how="outer")
+
+    sprint_frame = raw_weekend[raw_weekend["session"] == "S"].copy()
+    if not sprint_frame.empty:
+        sprint_frame = _select_with_missing(
+            sprint_frame,
+            join_keys
+            + [
+                "session_position",
+                "best_lap_seconds",
+                "best_lap_rank",
+                "best_lap_gap_to_session_best",
+                "session_air_temp_mean",
+                "session_track_temp_mean",
+                "session_humidity_mean",
+                "session_pressure_mean",
+                "session_wind_speed_mean",
+                "session_rainfall_flag",
+            ]
+        ).rename(
+            columns={
+                "session_position": "sprint_finish_position",
+                "best_lap_seconds": "sprint_best_lap_seconds",
+                "best_lap_rank": "sprint_best_lap_rank",
+                "best_lap_gap_to_session_best": "sprint_gap_to_best",
+                "session_air_temp_mean": "sprint_air_temp_mean",
+                "session_track_temp_mean": "sprint_track_temp_mean",
+                "session_humidity_mean": "sprint_humidity_mean",
+                "session_pressure_mean": "sprint_pressure_mean",
+                "session_wind_speed_mean": "sprint_wind_speed_mean",
+                "session_rainfall_flag": "sprint_rainfall_flag",
+            }
+        )
+        merged = sprint_frame if merged is None else merged.merge(sprint_frame, on=join_keys, how="outer")
+
+    qualifying_frame = raw_weekend[raw_weekend["session"] == "Q"].copy()
+    if not qualifying_frame.empty:
+        qualifying_frame = _select_with_missing(
+            qualifying_frame,
+            join_keys
+            + [
+                "session_position",
+                "qualifying_best_lap_seconds",
+                "best_lap_rank",
+                "best_lap_gap_to_session_best",
+                "session_air_temp_mean",
+                "session_track_temp_mean",
+                "session_humidity_mean",
+                "session_pressure_mean",
+                "session_wind_speed_mean",
+                "session_rainfall_flag",
+            ]
+        ).rename(
             columns={
                 "session_position": "qualifying_position",
                 "best_lap_rank": "qualifying_lap_rank",
@@ -127,12 +207,12 @@ def _load_weekend_feature_frame() -> pd.DataFrame:
     practice_seconds_columns = [column for column in practice_seconds_columns if not column.startswith("qualifying_")]
 
     merged["practice_sessions_completed"] = merged[practice_rank_columns].notna().sum(axis=1)
-    merged["practice_mean_best_lap_rank"] = merged[practice_rank_columns].mean(axis=1)
-    merged["practice_best_lap_seconds_min"] = merged[practice_seconds_columns].min(axis=1, skipna=True)
+    merged["practice_mean_best_lap_rank"] = _safe_row_mean(merged, practice_rank_columns)
+    merged["practice_best_lap_seconds_min"] = _safe_row_min(merged, practice_seconds_columns)
     merged["practice_total_lap_count"] = merged[practice_lap_count_columns].fillna(0).sum(axis=1)
     gap_columns = [column for column in merged.columns if column.endswith("_gap_to_best")]
-    merged["practice_mean_gap_to_best"] = merged[gap_columns].mean(axis=1, skipna=True) if gap_columns else pd.NA
-    merged["practice_best_rank"] = merged[practice_rank_columns].min(axis=1, skipna=True)
+    merged["practice_mean_gap_to_best"] = _safe_row_mean(merged, gap_columns)
+    merged["practice_best_rank"] = _safe_row_min(merged, practice_rank_columns)
     if {"fp1_best_lap_seconds", "fp3_best_lap_seconds"}.issubset(merged.columns):
         merged["practice_improvement_fp1_to_fp3"] = (
             merged["fp1_best_lap_seconds"] - merged["fp3_best_lap_seconds"]
@@ -142,10 +222,18 @@ def _load_weekend_feature_frame() -> pd.DataFrame:
     temp_columns = [column for column in merged.columns if column.endswith("_air_temp_mean") and not column.startswith("qualifying_")]
     track_temp_columns = [column for column in merged.columns if column.endswith("_track_temp_mean") and not column.startswith("qualifying_")]
     rain_columns = [column for column in merged.columns if column.endswith("_rainfall_flag") and not column.startswith("qualifying_")]
-    merged["practice_air_temp_mean"] = merged[temp_columns].mean(axis=1, skipna=True) if temp_columns else pd.NA
-    merged["practice_track_temp_mean"] = merged[track_temp_columns].mean(axis=1, skipna=True) if track_temp_columns else pd.NA
+    merged["practice_air_temp_mean"] = _safe_row_mean(merged, temp_columns)
+    merged["practice_track_temp_mean"] = _safe_row_mean(merged, track_temp_columns)
     merged["practice_any_rain_flag"] = merged[rain_columns].fillna(0).max(axis=1) if rain_columns else 0
     return merged
+
+
+def _select_with_missing(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    selected = frame.copy()
+    for column in columns:
+        if column not in selected.columns:
+            selected[column] = pd.NA
+    return selected[columns]
 
 
 def _attach_weekend_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -163,13 +251,73 @@ def _attach_weather_forecasts(df: pd.DataFrame) -> pd.DataFrame:
     return df.merge(forecasts, on=["season", "round"], how="left")
 
 
+def _attach_circuit_metadata(df: pd.DataFrame) -> pd.DataFrame:
+    metadata = load_circuit_metadata()
+    if metadata.empty:
+        return df
+    return df.merge(metadata, on=["circuitId"], how="left")
+
+
+def _attach_strategy_priors(df: pd.DataFrame) -> pd.DataFrame:
+    priors = load_strategy_priors()
+    if priors.empty:
+        return df
+    return df.merge(priors, on=["circuitId"], how="left")
+
+
+def _attach_grid_penalties(df: pd.DataFrame) -> pd.DataFrame:
+    penalties = load_grid_penalties()
+    if penalties.empty:
+        return df
+    merged = df.merge(
+        penalties[
+            [
+                "season",
+                "round",
+                "driverCode",
+                "grid_penalty_places",
+                "final_grid_position",
+                "pit_lane_start",
+            ]
+        ],
+        on=["season", "round", "driverCode"],
+        how="left",
+    )
+    if "pit_lane_start" in merged.columns:
+        merged["pit_lane_start"] = merged["pit_lane_start"].astype("boolean").fillna(False)
+    return merged
+
+
+def _safe_row_mean(df: pd.DataFrame, columns: list[str]) -> pd.Series:
+    if not columns:
+        return pd.Series(pd.NA, index=df.index)
+    subset = df[columns]
+    if subset.notna().sum().sum() == 0:
+        return pd.Series(pd.NA, index=df.index)
+    return subset.mean(axis=1, skipna=True)
+
+
+def _safe_row_min(df: pd.DataFrame, columns: list[str]) -> pd.Series:
+    if not columns:
+        return pd.Series(pd.NA, index=df.index)
+    subset = df[columns]
+    if subset.notna().sum().sum() == 0:
+        return pd.Series(pd.NA, index=df.index)
+    return subset.min(axis=1, skipna=True)
+
+
 def _add_relative_competition_features(df: pd.DataFrame) -> pd.DataFrame:
     group_keys = ["season", "round"]
     team_group_keys = ["season", "round", "constructorId"]
 
     if "qualifying_position" in df.columns:
         df["grid_minus_quali"] = df["grid_position_num"] - df["qualifying_position"]
-        df["grid_penalty_places"] = (df["grid_minus_quali"]).clip(lower=0)
+        if "grid_penalty_places" in df.columns:
+            df["grid_penalty_places"] = pd.to_numeric(df["grid_penalty_places"], errors="coerce").fillna(
+                df["grid_minus_quali"].clip(lower=0)
+            )
+        else:
+            df["grid_penalty_places"] = df["grid_minus_quali"].clip(lower=0)
         df["grid_promotion_places"] = (-df["grid_minus_quali"]).clip(lower=0)
         df["front_row_flag"] = (df["qualifying_position"] <= 2).astype(int)
         df["top_3_quali_flag"] = (df["qualifying_position"] <= 3).astype(int)
@@ -187,6 +335,16 @@ def _add_relative_competition_features(df: pd.DataFrame) -> pd.DataFrame:
     else:
         df["qualifying_gap_rank"] = pd.NA
 
+    if "sprint_qualifying_position" in df.columns:
+        df["sprint_qualifying_rank_delta"] = df["sprint_qualifying_position"] - df.groupby(group_keys)["sprint_qualifying_position"].transform("median")
+    else:
+        df["sprint_qualifying_rank_delta"] = pd.NA
+
+    if "sprint_finish_position" in df.columns:
+        df["sprint_finish_rank_delta"] = df["sprint_finish_position"] - df.groupby(group_keys)["sprint_finish_position"].transform("median")
+    else:
+        df["sprint_finish_rank_delta"] = pd.NA
+
     practice_rank_cols = [column for column in ("fp1_best_lap_rank", "fp2_best_lap_rank", "fp3_best_lap_rank") if column in df.columns]
     if practice_rank_cols:
         df["practice_rank_std"] = df[practice_rank_cols].std(axis=1)
@@ -202,17 +360,30 @@ def _add_relative_competition_features(df: pd.DataFrame) -> pd.DataFrame:
         if column in df.columns
     ]
     if long_run_cols:
-        df["practice_long_run_avg_seconds"] = df[long_run_cols].mean(axis=1, skipna=True)
-        df["practice_long_run_best_seconds"] = df[long_run_cols].min(axis=1, skipna=True)
+        df["practice_long_run_avg_seconds"] = _safe_row_mean(df, long_run_cols)
+        df["practice_long_run_best_seconds"] = _safe_row_min(df, long_run_cols)
         df["practice_long_run_rank"] = df.groupby(group_keys)["practice_long_run_best_seconds"].rank(method="min")
     else:
         df["practice_long_run_avg_seconds"] = pd.NA
         df["practice_long_run_best_seconds"] = pd.NA
         df["practice_long_run_rank"] = pd.NA
     if degradation_cols:
-        df["practice_degradation_mean"] = df[degradation_cols].mean(axis=1, skipna=True)
+        df["practice_degradation_mean"] = _safe_row_mean(df, degradation_cols)
     else:
         df["practice_degradation_mean"] = pd.NA
+
+    compound_long_run_cols = {
+        "soft": [column for column in ("fp1_long_run_soft_avg_lap_seconds", "fp2_long_run_soft_avg_lap_seconds", "fp3_long_run_soft_avg_lap_seconds") if column in df.columns],
+        "medium": [column for column in ("fp1_long_run_medium_avg_lap_seconds", "fp2_long_run_medium_avg_lap_seconds", "fp3_long_run_medium_avg_lap_seconds") if column in df.columns],
+        "hard": [column for column in ("fp1_long_run_hard_avg_lap_seconds", "fp2_long_run_hard_avg_lap_seconds", "fp3_long_run_hard_avg_lap_seconds") if column in df.columns],
+    }
+    for compound, columns in compound_long_run_cols.items():
+        if columns:
+            df[f"practice_long_run_{compound}_avg_seconds"] = _safe_row_mean(df, columns)
+            df[f"practice_long_run_{compound}_best_seconds"] = _safe_row_min(df, columns)
+        else:
+            df[f"practice_long_run_{compound}_avg_seconds"] = pd.NA
+            df[f"practice_long_run_{compound}_best_seconds"] = pd.NA
 
     for column in (
         "qualifying_position",
@@ -222,6 +393,10 @@ def _add_relative_competition_features(df: pd.DataFrame) -> pd.DataFrame:
         "practice_best_rank",
         "practice_long_run_rank",
         "practice_degradation_mean",
+        "sprint_qualifying_position",
+        "sprint_qualifying_gap_to_best",
+        "sprint_finish_position",
+        "sprint_gap_to_best",
     ):
         if column not in df.columns:
             continue
@@ -246,9 +421,17 @@ def build_feature_dataset(
     df = raw_results.copy() if raw_results is not None else load_raw_results()
     df = _attach_weekend_features(df)
     df = _attach_weather_forecasts(df)
+    df = _attach_circuit_metadata(df)
+    df = _attach_strategy_priors(df)
+    df = _attach_grid_penalties(df)
     df.sort_values(["season", "round", "raceDate", "driverId"], inplace=True)
     df["finish_position_num"] = pd.to_numeric(df["position"], errors="coerce")
     df["grid_position_num"] = pd.to_numeric(df["grid"], errors="coerce")
+    if "final_grid_position" not in df.columns:
+        df["final_grid_position"] = df["grid_position_num"]
+    else:
+        df["final_grid_position"] = pd.to_numeric(df["final_grid_position"], errors="coerce")
+        df["final_grid_position"] = df["final_grid_position"].fillna(df["grid_position_num"])
     df["did_finish"] = (~df["status"].fillna("").str.contains("Not classified|Did not", case=False)).astype(int)
     df["dnf_flag"] = (df["did_finish"] == 0).astype(int)
     status_text = df["status"].fillna("").str.lower()
@@ -367,11 +550,21 @@ def build_feature_dataset(
         or column.startswith("forecast_")
     ]
     fill_median_columns = [column for column in fill_median_columns if column not in fill_zero_columns]
+    fill_mode_columns = [
+        column
+        for column in df.columns
+        if column.endswith("_compound") or column == "forecast_condition"
+    ]
+    fill_median_columns = [column for column in fill_median_columns if column not in fill_mode_columns]
 
     for column in sorted(set(fill_zero_columns)):
         df[column] = df[column].fillna(0)
     for column in sorted(set(fill_median_columns)):
         df[column] = df[column].fillna(df[column].median())
+    for column in sorted(set(fill_mode_columns)):
+        mode = df[column].mode(dropna=True)
+        fallback = mode.iloc[0] if not mode.empty else "UNKNOWN"
+        df[column] = df[column].fillna(fallback)
 
     if save_output:
         ensure_dir(PROCESSED_DIR)
