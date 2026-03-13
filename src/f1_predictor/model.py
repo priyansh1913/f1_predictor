@@ -27,15 +27,28 @@ from f1_predictor.utils import ensure_dir
 
 TARGET_COLUMN = "isWin"
 MODEL_STAGES = ("pre_quali", "post_quali", "final_grid")
+SPRINT_QUALI_STAGE = "sprint_quali"
+SUPPORTED_MODEL_STAGES = MODEL_STAGES + (SPRINT_QUALI_STAGE,)
 STAGE_EXCLUDED_PREFIXES = {
     "pre_quali": ("qualifying_", "grid_", "front_row_", "top_3_", "top_10_"),
     "post_quali": ("grid_penalty_", "grid_promotion_", "penalty_", "final_grid_"),
     "final_grid": (),
+    "sprint_quali": (
+        "sprint_",
+        "qualifying_",
+        "grid_",
+        "front_row_",
+        "top_3_",
+        "top_10_",
+        "final_grid_",
+        "penalty_",
+    ),
 }
 STAGE_EXCLUDED_COLUMNS = {
     "pre_quali": {"grid", "grid_position_num"},
     "post_quali": set(),
     "final_grid": set(),
+    "sprint_quali": {"grid", "grid_position_num", "position", "finish_position_num"},
 }
 IDENTIFIER_COLUMNS = [
     "season",
@@ -109,8 +122,8 @@ def get_feature_columns(df: pd.DataFrame, stage: str) -> tuple[list[str], list[s
 
 
 def _validate_stage(stage: str) -> None:
-    if stage not in MODEL_STAGES:
-        raise ValueError(f"Unknown stage '{stage}'. Expected one of: {', '.join(MODEL_STAGES)}")
+    if stage not in SUPPORTED_MODEL_STAGES:
+        raise ValueError(f"Unknown stage '{stage}'. Expected one of: {', '.join(SUPPORTED_MODEL_STAGES)}")
 
 
 def _make_preprocessor(numeric_columns: list[str], categorical_columns: list[str]) -> ColumnTransformer:
@@ -596,7 +609,13 @@ def _metrics_sort_key(metrics: dict[str, float]) -> tuple[float, float, float, f
     )
 
 
-def _fit_bundle(train_df: pd.DataFrame, feature_df: pd.DataFrame, stage: str, tuning_mode: str = "fast") -> dict:
+def _fit_bundle(
+    train_df: pd.DataFrame,
+    feature_df: pd.DataFrame,
+    stage: str,
+    tuning_mode: str = "fast",
+    fit_auxiliary: bool = True,
+) -> dict:
     numeric_columns, categorical_columns = get_feature_columns(feature_df, stage=stage)
     feature_columns = numeric_columns + categorical_columns
     fit_df, validation_df = _split_train_validation(train_df)
@@ -632,12 +651,21 @@ def _fit_bundle(train_df: pd.DataFrame, feature_df: pd.DataFrame, stage: str, tu
         estimator=best_estimator,
     )
     pipeline.fit(train_df[feature_columns], train_df[TARGET_COLUMN])
-    auxiliary_models = _fit_auxiliary_models(
-        train_df=train_df,
-        feature_columns=feature_columns,
-        numeric_columns=numeric_columns,
-        categorical_columns=categorical_columns,
-    )
+    if fit_auxiliary:
+        auxiliary_models = _fit_auxiliary_models(
+            train_df=train_df,
+            feature_columns=feature_columns,
+            numeric_columns=numeric_columns,
+            categorical_columns=categorical_columns,
+        )
+    else:
+        auxiliary_models = {
+            "finish_probability_pipeline": None,
+            "podium_probability_pipeline": None,
+            "top_10_probability_pipeline": None,
+            "finish_position_pipeline": None,
+            "finish_position_mae": None,
+        }
     return {
         "model_name": best_name,
         "pipeline": pipeline,
@@ -674,22 +702,30 @@ def train_winner_model(
     if train_df.empty or test_df.empty:
         raise RuntimeError("Need at least two time periods of data to train and validate the model.")
 
-    bundle = _fit_bundle(train_df=train_df, feature_df=df, stage=stage, tuning_mode=tuning_mode)
+    bundle = _fit_bundle(
+        train_df=train_df,
+        feature_df=df,
+        stage=stage,
+        tuning_mode=tuning_mode,
+        fit_auxiliary=stage != SPRINT_QUALI_STAGE,
+    )
     feature_columns = bundle["numeric_columns"] + bundle["categorical_columns"]
     probabilities = pd.Series(bundle["pipeline"].predict_proba(test_df[feature_columns])[:, 1], index=test_df.index)
     metrics = _compute_metrics(test_df=test_df, probabilities=probabilities)
 
     ensure_dir(MODELS_DIR)
     all_bundles = load_model_bundle(allow_missing=True)
+    finish_model_metrics = {}
     finish_feature_columns = bundle["numeric_columns"] + bundle["categorical_columns"]
-    finish_probability = pd.Series(
-        bundle["finish_probability_pipeline"].predict_proba(test_df[finish_feature_columns])[:, 1],
-        index=test_df.index,
-    )
-    finish_model_metrics = _compute_metrics(
-        test_df=test_df.assign(isWin=test_df["did_finish"].astype(int)),
-        probabilities=finish_probability,
-    )
+    if bundle.get("finish_probability_pipeline") is not None:
+        finish_probability = pd.Series(
+            bundle["finish_probability_pipeline"].predict_proba(test_df[finish_feature_columns])[:, 1],
+            index=test_df.index,
+        )
+        finish_model_metrics = _compute_metrics(
+            test_df=test_df.assign(isWin=test_df["did_finish"].astype(int)),
+            probabilities=finish_probability,
+        )
     finish_position_metrics = {}
     if bundle.get("finish_position_pipeline") is not None:
         finish_position_test = test_df.dropna(subset=["finish_position_num"]).copy()
@@ -737,6 +773,25 @@ def train_all_stage_models(
         )
         for stage in MODEL_STAGES
     ]
+
+
+def train_sprint_qualifying_model(
+    feature_df: pd.DataFrame | None = None,
+    min_train_season: int | None = None,
+    tuning_mode: str = "full",
+) -> TrainSummary:
+    df = feature_df.copy() if feature_df is not None else load_feature_dataset()
+    sprint_position = pd.to_numeric(df.get("sprint_qualifying_position"), errors="coerce")
+    sprint_df = df[sprint_position.notna()].copy()
+    if sprint_df.empty:
+        raise RuntimeError("No sprint qualifying rows are available. Fetch sprint weekends and rebuild the dataset first.")
+    sprint_df[TARGET_COLUMN] = (pd.to_numeric(sprint_df["sprint_qualifying_position"], errors="coerce") == 1).astype(int)
+    return train_winner_model(
+        feature_df=sprint_df,
+        min_train_season=min_train_season,
+        stage=SPRINT_QUALI_STAGE,
+        tuning_mode=tuning_mode,
+    )
 
 
 def walk_forward_backtest(

@@ -5,8 +5,8 @@ import typer
 from f1_predictor.data import fetch_historical_results
 from f1_predictor.features import build_feature_dataset
 from f1_predictor.inputs import fetch_weather_forecasts
-from f1_predictor.model import train_all_stage_models, train_winner_model, walk_forward_backtest
-from f1_predictor.predict import predict_race
+from f1_predictor.model import train_all_stage_models, train_sprint_qualifying_model, train_winner_model, walk_forward_backtest
+from f1_predictor.predict import predict_race, predict_sprint_qualifying
 from f1_predictor.weekend import fetch_weekend_session_features_range, validate_weekend_dataset
 
 
@@ -120,6 +120,34 @@ def predict_race_command(
 ) -> None:
     summary = predict_race(season=season, round_number=round_number, stage=stage)
     typer.echo(f"Prediction for {summary.race_name} ({summary.season} round {summary.round_number}, {summary.stage})")
+    typer.echo(summary.predictions.head(top_n).to_string(index=False, float_format=lambda value: f"{value:.4f}"))
+
+
+@app.command("train-sprint-quali-model")
+def train_sprint_quali_model_command(
+    min_train_season: int = 2021,
+    tuning_mode: str = typer.Option("full", help="Tuning mode: fast or full."),
+) -> None:
+    summary = train_sprint_qualifying_model(min_train_season=min_train_season, tuning_mode=tuning_mode)
+    typer.echo("Stage: sprint_quali")
+    typer.echo(f"Selected model: {summary.model_name}")
+    typer.echo(f"Train rows: {summary.train_rows}")
+    typer.echo(f"Test rows: {summary.test_rows}")
+    typer.echo(f"Log loss: {summary.log_loss:.4f}")
+    typer.echo(f"Brier score: {summary.brier_score:.4f}")
+    typer.echo(f"ROC AUC: {summary.roc_auc:.4f}")
+    typer.echo(f"Race top-1 accuracy: {summary.top_1_accuracy:.4f}")
+    typer.echo(f"Saved model to {summary.output_path}")
+
+
+@app.command("predict-sprint-quali")
+def predict_sprint_quali_command(
+    season: int = typer.Option(..., help="Target season."),
+    round_number: int = typer.Option(..., help="Target round number."),
+    top_n: int = typer.Option(20, help="Number of drivers to show."),
+) -> None:
+    summary = predict_sprint_qualifying(season=season, round_number=round_number)
+    typer.echo(f"Sprint qualifying prediction for {summary.race_name} ({summary.season} round {summary.round_number})")
     typer.echo(summary.predictions.head(top_n).to_string(index=False, float_format=lambda value: f"{value:.4f}"))
 
 

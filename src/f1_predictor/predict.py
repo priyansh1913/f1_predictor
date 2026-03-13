@@ -7,13 +7,21 @@ import pandas as pd
 from fastf1.ergast import Ergast
 
 from f1_predictor.features import build_feature_dataset, load_raw_results
-from f1_predictor.model import load_model_bundle
+from f1_predictor.model import SPRINT_QUALI_STAGE, load_model_bundle
 from f1_predictor.weekend import build_target_entry_rows
 
 
 @dataclass(frozen=True)
 class PredictionSummary:
     stage: str
+    season: int
+    round_number: int
+    race_name: str
+    predictions: pd.DataFrame
+
+
+@dataclass(frozen=True)
+class SprintQualifyingPredictionSummary:
     season: int
     round_number: int
     race_name: str
@@ -104,6 +112,45 @@ def predict_race(season: int, round_number: int, stage: str = "final_grid") -> P
         season=season,
         round_number=round_number,
         race_name=race_name,
+        predictions=predictions,
+    )
+
+
+def predict_sprint_qualifying(season: int, round_number: int) -> SprintQualifyingPredictionSummary:
+    summary = predict_race(season=season, round_number=round_number, stage=SPRINT_QUALI_STAGE)
+    predictions = summary.predictions[
+        [
+            "driverName",
+            "driverCode",
+            "constructorName",
+            "season",
+            "round",
+            "raceName",
+            "win_probability",
+            "podium_probability",
+            "top_10_probability",
+            "expected_finish_position",
+        ]
+    ].copy()
+    predictions.rename(
+        columns={
+            "win_probability": "pole_probability",
+            "podium_probability": "top_3_probability",
+            "top_10_probability": "top_10_in_sq_probability",
+            "expected_finish_position": "expected_sq_position",
+        },
+        inplace=True,
+    )
+    predictions.sort_values(
+        ["pole_probability", "top_3_probability", "expected_sq_position"],
+        ascending=[False, False, True],
+        inplace=True,
+    )
+    predictions.reset_index(drop=True, inplace=True)
+    return SprintQualifyingPredictionSummary(
+        season=season,
+        round_number=round_number,
+        race_name=summary.race_name,
         predictions=predictions,
     )
 
